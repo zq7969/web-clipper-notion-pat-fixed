@@ -5,7 +5,11 @@ on:
     # Every Monday at UTC 00:00 = Beijing Time 08:00
     - cron: '0 0 * * 1'
   workflow_dispatch:
-    description: 'Manual trigger: check upstream latest release and sync if there is a new tag'
+    inputs:
+      force_build:
+        description: 'Force build & publish release even when no new upstream tag (re-publish current version)'
+        type: boolean
+        default: false
 
 # Prevent multiple sync runs from happening at the same time
 concurrency: sync-upstream
@@ -57,18 +61,30 @@ jobs:
           echo "new_tag=$NEW_TAG" >> "$GITHUB_OUTPUT"
           echo "Official upstream latest release tag: $NEW_TAG"
 
-      - name: Compare tags — skip if no new upstream release
+      - name: Compare tags — decide whether to sync and/or build
         id: compare
+        env:
+          FORCE_BUILD: ${{ inputs.force_build }}
         run: |
           LAST="${{ steps.read_local_tag.outputs.last_tag }}"
           NEW="${{ steps.query_upstream.outputs.new_tag }}"
           if [ "$LAST" = "$NEW" ]; then
             echo "has_new=false" >> "$GITHUB_OUTPUT"
-            echo "✅ No new upstream release (last-synced $LAST == latest $NEW) — exiting gracefully."
-            exit 0
+            echo "✅ No new upstream release (last-synced $LAST == latest $NEW)."
           else
             echo "has_new=true" >> "$GITHUB_OUTPUT"
             echo "🆕 Found new upstream release! $LAST → $NEW"
+          fi
+          # force_build=true (manual dispatch only) rebuilds and republishes the
+          # current version even when there is nothing new to merge.
+          if [ "$FORCE_BUILD" = "true" ]; then
+            echo "should_build=true" >> "$GITHUB_OUTPUT"
+            echo "🔧 force_build=true — build & publish will run regardless of tag state."
+          elif [ "$LAST" = "$NEW" ]; then
+            echo "should_build=false" >> "$GITHUB_OUTPUT"
+            echo "Nothing to build — exiting gracefully."
+          else
+            echo "should_build=true" >> "$GITHUB_OUTPUT"
           fi
 
       - name: Merge upstream new release tag into main (fail on conflicts)
@@ -81,27 +97,27 @@ jobs:
           echo "✅ Merge succeeded."
 
       - name: Setup Node.js 16.x & pnpm 8
-        if: steps.compare.outputs.has_new == 'true'
+        if: steps.compare.outputs.should_build == 'true'
         uses: actions/setup-node@v4
         with:
           node-version: '16.x'
 
       - name: Setup pnpm (match packageManager field)
-        if: steps.compare.outputs.has_new == 'true'
+        if: steps.compare.outputs.should_build == 'true'
         uses: pnpm/action-setup@v4
         with:
           version: 8.14.0
           run_install: false
 
       - name: Get pnpm store path (for cache key)
-        if: steps.compare.outputs.has_new == 'true'
+        if: steps.compare.outputs.should_build == 'true'
         id: pnpm-store
         shell: bash
         run: |
           echo "store_path=$(pnpm store path)" >> "$GITHUB_OUTPUT"
 
       - name: Cache pnpm modules
-        if: steps.compare.outputs.has_new == 'true'
+        if: steps.compare.outputs.should_build == 'true'
         uses: actions/cache@v4
         with:
           path: ${{ steps.pnpm-store.outputs.store_path }}
@@ -110,32 +126,36 @@ jobs:
             ${{ runner.os }}-pnpm-store-
 
       - name: Install dependencies (strict frozen lockfile)
-        if: steps.compare.outputs.has_new == 'true'
+        if: steps.compare.outputs.should_build == 'true'
         run: pnpm install --frozen-lockfile
 
       - name: Run unit tests
-        if: steps.compare.outputs.has_new == 'true'
+        if: steps.compare.outputs.should_build == 'true'
         run: pnpm run test
 
       - name: Build Chrome MV3 release zip
-        if: steps.compare.outputs.has_new == 'true'
+        if: steps.compare.outputs.should_build == 'true'
         run: |
           pnpm run release
           ls -lh release/web-clipper-chrome.zip
 
       - name: Update .upstream-last-tag & commit
-        if: steps.compare.outputs.has_new == 'true'
+        if: steps.compare.outputs.should_build == 'true'
         id: commit_bump
         env:
           NEW_TAG: ${{ steps.query_upstream.outputs.new_tag }}
         run: |
           echo -n "$NEW_TAG" > .upstream-last-tag
-          git add .upstream-last-tag
-          git commit -m "chore: bump upstream last-synced tag to $NEW_TAG"
+          if git diff --quiet -- .upstream-last-tag; then
+            echo "Tag unchanged — nothing to commit."
+          else
+            git add .upstream-last-tag
+            git commit -m "chore: bump upstream last-synced tag to $NEW_TAG"
+          fi
           echo "commit_sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
 
       - name: Push updated main branch back to origin
-        if: steps.compare.outputs.has_new == 'true'
+        if: steps.compare.outputs.should_build == 'true'
         env:
           PAT: ${{ secrets.PAT }}
         run: |
@@ -148,7 +168,7 @@ jobs:
           git push "$PUSH_URL" HEAD:main
 
       - name: Publish GitHub Release with chrome zip attached
-        if: steps.compare.outputs.has_new == 'true'
+        if: steps.compare.outputs.should_build == 'true'
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ steps.query_upstream.outputs.new_tag }}-pat-fixed
