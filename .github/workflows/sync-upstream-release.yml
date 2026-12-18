@@ -102,11 +102,12 @@ jobs:
         with:
           node-version: '16.x'
 
-      - name: Setup pnpm (match packageManager field)
+      - name: Setup pnpm (from package.json packageManager field)
         if: steps.compare.outputs.should_build == 'true'
         uses: pnpm/action-setup@v4
         with:
-          version: 8.14.0
+          # version 必须留空：package.json 已声明 packageManager (pnpm@8.14.0+sha512...)
+          # 两处同时指定会触发 "Multiple versions of pnpm specified" 错误
           run_install: false
 
       - name: Get pnpm store path (for cache key)
