@@ -137,6 +137,8 @@ jobs:
       - name: Build Chrome MV3 release zip
         if: steps.compare.outputs.should_build == 'true'
         run: |
+          # webpack.common.js 在模块加载阶段就 readdirSync('dist')，全新 clone 无此目录会 ENOENT
+          mkdir -p dist
           pnpm run release
           ls -lh release/web-clipper-chrome.zip
 
